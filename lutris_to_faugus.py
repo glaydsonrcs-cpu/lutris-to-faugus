@@ -438,12 +438,68 @@ class Conversion:
     warnings: list = field(default_factory=list)
 
 
+def load_global_config(install: LutrisInstall) -> dict:
+    """Merge Lutris' global layers: system.yml, then runners/wine.yml.
+
+    Lutris applies system defaults to every game, runner defaults on
+    top of those, and the per-game config last. Newer Lutris keeps
+    these files in the data dir (~/.local/share/lutris); older
+    installs keep them in ~/.config/lutris, next to games/. Both
+    locations are checked, data dir first.
+    """
+    merged: dict = {}
+    bases = []
+    for base in (install.data_dir,
+                 install.config_games_dir.parent,
+                 *[d.parent for d in install.extra_config_games_dirs]):
+        if base not in bases:
+            bases.append(base)
+    for rel in (Path("system.yml"), Path("runners/wine.yml")):
+        for base in bases:
+            candidate = base / rel
+            if candidate.is_file():
+                merged = merge_config(merged, load_yaml(candidate))
+                break
+    return merged
+
+
+def merge_config(base: dict, overlay: dict) -> dict:
+    """Overlay one Lutris config layer on another, section by section.
+
+    Scalar keys are replaced; the env/overrides mappings inside a
+    section are merged key by key so a game can add one variable
+    without dropping the global ones.
+    """
+    out = {section: (dict(values) if isinstance(values, dict) else values)
+           for section, values in base.items()}
+    for section, values in overlay.items():
+        if isinstance(values, dict) and isinstance(out.get(section), dict):
+            merged = dict(out[section])
+            for key, value in values.items():
+                if key in ("env", "overrides") and isinstance(value, dict) \
+                        and isinstance(merged.get(key), dict):
+                    merged[key] = {**merged[key], **value}
+                else:
+                    merged[key] = value
+            out[section] = merged
+        else:
+            out[section] = values
+    return out
+
+
 def convert_game(game: LutrisGame, install: LutrisInstall, home: Path,
                  runner: str, prefix_mode: str,
-                 faugus_prefixes_dir: Path) -> Conversion | None:
+                 faugus_prefixes_dir: Path,
+                 global_cfg: dict | None = None) -> Conversion | None:
     cfg = game.config
     if isinstance(cfg.get("script"), dict) and "game" not in cfg:
         cfg = {**cfg, **cfg["script"]}
+    if global_cfg:
+        # Global layers must not supply a game's identity or exe:
+        # only the system/wine sections carry over.
+        cfg = merge_config(
+            {k: v for k, v in global_cfg.items() if k in ("system", "wine")},
+            cfg)
     game_cfg = cfg.get("game") or {}
     system_cfg = cfg.get("system") or {}
     wine_cfg = cfg.get("wine") or {}
@@ -721,6 +777,11 @@ def main(argv=None) -> int:
     existing_paths = {(e.get("path"), e.get("prefix"))
                       for e in existing if isinstance(e, dict)}
 
+    global_cfg = load_global_config(lutris)
+    if global_cfg:
+        print("Global Lutris config (system.yml / runners/wine.yml) "
+              "will be merged under each game config.")
+        print()
     only = {value.lower() for value in args.only}
     conversions: list[Conversion] = []
     skipped: list[str] = []
@@ -738,7 +799,8 @@ def main(argv=None) -> int:
                 "Faugus only runs Windows games")
             continue
         conv = convert_game(game, lutris, home, args.runner,
-                            args.prefix_mode, faugus.prefixes_dir)
+                            args.prefix_mode, faugus.prefixes_dir,
+                            global_cfg)
         if conv is None or not conv.entry:
             skipped.append(f"{game.name}: "
                            + "; ".join(conv.warnings if conv else ["no config"]))
@@ -759,6 +821,19 @@ def main(argv=None) -> int:
             entry["gameid"] = unique_gameid(entry["gameid"], existing_ids)
         existing_ids.add(entry["gameid"])
         to_write.append(conv)
+
+    by_prefix: dict[str, list[str]] = {}
+    for conv in to_write:
+        if conv.source_prefix:
+            by_prefix.setdefault(conv.source_prefix, []).append(
+                conv.lutris_name)
+    for prefix, names in sorted(by_prefix.items()):
+        if len(names) > 1:
+            print(f"! shared prefix: {', '.join(names)} all use {prefix}")
+            if args.prefix_mode == "copy":
+                print("! --prefix-mode copy would duplicate that prefix "
+                      f"{len(names)} times; consider reuse for these games.")
+            print()
 
     for conv in to_write:
         entry = conv.entry
